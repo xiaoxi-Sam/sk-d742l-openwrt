@@ -1,0 +1,182 @@
+# SK-D742L (ZXIC ZX279127S) — Mainline Linux bring-up
+
+创维 **SK-D742L** 光猫（SoC：中兴微 **ZX279127S**，Cortex-A9 1GHz / 512MB DDR3 @0x40000000 / 256MB SPI NAND）的 **mainline Linux / OpenWrt 移植记录**。
+
+这不是一份"成品固件"，而是一份**可复现的移植过程 + 工具链 + 逆向后的事实清单**。
+写这个仓库的唯一目的：让下一个拿到 ZX279127S / ZX279128R 设备的人，不用从 UART 为什么没输出开始重新踩坑。
+
+> 现状：**mainline Linux 6.6 已能在这颗 SoC 上启动**，串口（非标准 +4 偏移）可打印内核日志。
+> 未完成：NAND / 以太网 / PON 驱动 —— 这三块是私有 IP，mainline 无驱动，需要逆向。
+
+---
+
+## 为什么这个仓库存在
+
+OpenWrt 官方论坛对 ZX279128R/S 这一代（Cortex-A9）的结论是"SoC isn't supported"
+（[例 1](https://forum.openwrt.org/t/support-for-zx279128s/196946)、[例 2](https://forum.openwrt.org/t/why-do-affordable-wi-fi-6-routers-like-the-zte-zxhn-e1600-and-h3601-not-support-openwrt/195814/3)）。
+
+而 ZX279133（双核 A53，如创维 SK-D840N / 中兴 F7005MV3）之所以有人几天就能刷 OpenWrt，
+是因为**那一代原厂固件本身就是基于 OpenWrt 的**，社区项目只是改启动参数 + 换 rootfs。
+两代芯片支持情况完全断层，不能照抄。
+
+所以我们只能用 mainline 从零建 BSP。以下是已经踩通的部分。
+
+---
+
+## 硬件事实
+
+| 项目 | 值 |
+|---|---|
+| 型号 | 创维 SK-D742L，固件 `SK-D742L_V2.0.0_SVN337494_VID198_DQ310` |
+| SoC | ZXIC ZX279127S，ARMv7 Cortex-A9 单核 1GHz（CPUID `414fc091`） |
+| 内存 | 512MB DDR3，物理基址 `0x40000000` |
+| 存储 | 256MB SPI NAND（GigaDevice/ESMT，ID `c8 92 c8`），block 128KB / page 2048 / OOB 64 |
+| 串口 | 115200 8N1，UART 基址 `0x94404000`，**寄存器整体 +4 字节偏移** |
+| 以太网 | PC 侧固定 `192.168.1.200/24`，设备 `192.168.1.1` |
+
+### 串口接线
+
+三线交叉，不接 VCC：
+
+```
+USB-TTL TX  ->  主板 RX
+USB-TTL RX  ->  主板 TX
+GND         ->  GND
+```
+
+### 分区表（SPI NAND）
+
+| 分区 | 起始 | 大小 |
+|---|---|---|
+| boot | 0x0000000 | 0x200000 |
+| kernel0 | 0x0200000 | 0x2000000 |
+| kernel1 | 0x02200000 | 0x2000000 |
+| others | 0x04200000 | 0x600000 |
+| parameter | 0x04800000 | 0x400000 |
+| usercfg | 0x04C00000 | 0x800000 |
+| middleware | 0x05400000 | 0x400000 |
+| wlan | 0x05800000 | — |
+| phoneapp0/1 | 0x05C00000 / 0x05E00000 | — |
+| osgi0 | 0x06000000 | 0x1E00000 |
+| osgi1 | 0x07E00000 | 0x1E00000 |
+| plugin_data | 0x09C00000 | 0x6000000 |
+| awifi | 0x0FC00000 | — |
+
+**没有空闲的 kernel2 分区**，所以 ZX279133 那套"借 kernel2 起 initramfs"的玩法这里用不了。
+
+---
+
+## 核心发现：UART 寄存器 +4 偏移
+
+这是整个项目最关键的一条，也是内核一直黑屏的真正原因。
+
+该 SoC 的 PL011 兼容 UART，**所有寄存器相对标准位置整体 +4 字节**：
+
+```
+标准 PL011         本 SoC
+UARTDR  +0x00   ->  +0x04   <- 数据寄存器写这里
+UARTCR  +0x30   ->  +0x34   <- 实测 = 0x00000301 (UARTEN|TXE|RXE)
+```
+
+在 U-Boot 下用 `mw.l` 逐个地址探测即可复现：
+
+```
+=> mw.l 0x94404000 0x41     <- 无输出
+=> mw.l 0x94404018 0x44     <- 无输出
+=> mw.l 0x94404004 0x45     <- 打印 E   ✅
+=> md.l 0x94404034 1
+94404034: 00000301          <- 正是 UARTCR
+```
+
+细节见 [`docs/uart-offset.md`](docs/uart-offset.md)。
+
+**衍生注意点**：字符之间必须留 ≈1ms 忙等，否则相邻字符互相覆盖（实测会丢字成 `Z292-EL-K`）。
+
+---
+
+## 已打通的部分
+
+1. **U-Boot 修复**：环境变量被重置成 `bootcmd=bootm 0x200000`（缺 NAND 读内核），
+   导致 `Wrong Image Format for bootm command` 无限复位。修复：`setenv bootcmd zxboot` + `saveenv`。
+2. **mainline 内核启动**：v6.6 + 自建 `mach-versatile` machine desc（`.dt_compat = {"zte,zx279127s"}`），
+   串口已能打印：
+   ```
+   Booting Linux on physical CPU 0x0
+   Linux version 6.6.0-dirty
+   CPU: ARMv7 Processor [414fc091] revision 1 (ARMv7)
+   OF: fdt: Machine model: ZTE ZX279127S
+   earlycon: zxic0 at MMIO 0x94404004
+   printk: bootconsole [zxic0] enabled
+   OF: reserved mem: pon_rsvmem
+   cma: Reserved 16 MiB
+   ```
+3. **设备树传递**：U-Boot 用 legacy 镜像路径 `bootm` 时不会自动放 DTB 进 r2，
+   必须显式传；且直接传 U-Boot 自己的 `fdtcontroladdr` 会触发 U-Boot 内部 `data abort`
+   （`ft_board_setup` 之后的 fixup 阶段）。可用做法：`cp.b` 复制到独立地址后再传。
+4. **串口上传工具链**：XMODEM-1K（1024 字节块）+ 断点续传，实测稳定 7 KB/s，4.5MB 镜像约 11 分钟。
+
+启动日志原文见 [`docs/boot-log.md`](docs/boot-log.md)。
+
+---
+
+## 工作状态
+
+| 项目 | 状态 |
+|---|---|
+| U-Boot 命令行 | ✅ |
+| DTB dump / 反编译 | ✅ 见 `dts/`（1539 行） |
+| mainline 内核启动 + earlycon | ✅ |
+| `debug_ll` 虚拟地址修复 | 🚧 代码已改，待上板验证 |
+| 完整控制台（pl011 +4 适配） | ❌ 待写 |
+| initramfs / rootfs | ❌ 待做 |
+| SPI NAND 驱动（`zxic,zx-denali-nand`） | ❌ 无 mainline 驱动 |
+| 以太网 / 交换芯片（`zte,zx27912x-*`） | ❌ 私有 IP，零文档 |
+| PON MAC / 光模块 | ❌ 最难，不保证成功 |
+| 写入 NAND + 回滚方案 | ❌ 目前全程只在 RAM 里跑，未写过 flash |
+
+---
+
+## 快速复现
+
+需要：USB-TTL（CP210x/CH340 均可）、Linux 主机、ARM 交叉工具链。
+
+```bash
+# 1. 串口上传工具
+python tools/uart_tool.py -p COM3 --catch 900 --jobfile job.json
+
+# 2. 打包 legacy uImage（bootm 需要，U-Boot 无 bootz / go）
+python tools/mk_uimg.py zImage uimage.bin 0x46ff0040
+
+# 3. kernel 侧改动见 kernel/ 目录，配置片段见 kernel/config/fragment.config
+```
+
+U-Boot 侧命令顺序（详见 `docs/uboot-notes.md`）：
+
+```
+setenv bootargs earlycon=zxic,0x94404004 ignore_loglevel
+loadx 0x46ff0000          # XMODEM-1K 上传
+cp.b 0x5f72a540 0x47500000 0x799d   # DTB 复制到独立地址
+md.l 0x47500000 1         # 应打印 edfe0dd0
+bootm 0x46ff0000 - 0x47500000
+```
+
+---
+
+## 参与
+
+如果你手上有 ZX279127S / ZX279128R / ZX279128S 的设备（创维、中兴、D-Link 的若干型号都用这代芯片），
+最有价值的贡献是：
+
+- **不同批次的完整 DTS dump**（`fdtcontroladdr` + `md.b` 拉回来即可，方法见 docs）
+- **`/proc/iomem`、`lsmod`、原厂内核版本号**
+- 任何私有 IP 的寄存器手册或厂商 SDK 片段
+
+这些能直接补齐 NAND / 以太网驱动缺的信息。
+
+## License
+
+- `kernel/` 下的内核代码与补丁：**GPL-2.0**
+- `tools/` 下脚本：**MIT**
+- `docs/`、`dts/`：**CC-BY-4.0**
+
+内核部分来自 Linux v6.6，遵循其原始许可证。

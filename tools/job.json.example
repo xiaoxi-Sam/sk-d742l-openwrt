@@ -1,0 +1,15 @@
+{
+  "port": "COM3",
+  "baud": 115200,
+  "log": "uart.log",
+  "catch": 1200,
+  "setcmd": "setenv bootargs earlycon=zxic,0x94404004 ignore_loglevel",
+  "chain": "uimage.bin",
+  "base": "0x46ff0000",
+  "chunk": "0x1E8000",
+  "tailfrom": 0,
+  "precmd": "cp.b 0x5f72a540 0x47500000 0x799d|md.l 0x47500000 1",
+  "bootfdt": "0x46ff0000",
+  "fdtaddr": "0x47500000",
+  "bootwait": 200
+}
