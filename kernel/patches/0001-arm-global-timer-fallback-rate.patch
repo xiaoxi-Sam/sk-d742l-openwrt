@@ -1,0 +1,57 @@
+--- a/drivers/clocksource/arm_global_timer.c
++++ b/drivers/clocksource/arm_global_timer.c
+@@ -376,21 +376,29 @@
+ 		err = clk_prepare_enable(gt_clk);
+ 		if (err)
+ 			goto out_unmap;
++		gt_clk_rate = clk_get_rate(gt_clk);
++		gt_clk_rate_change_nb.notifier_call =
++			gt_clk_rate_change_cb;
++		err = clk_notifier_register(gt_clk, &gt_clk_rate_change_nb);
++		if (err) {
++			pr_warn("Unable to register clock notifier\n");
++			goto out_clk;
++		}
+ 	} else {
+-		pr_warn("global-timer: clk not found\n");
+-		err = -EINVAL;
+-		goto out_unmap;
++		/*
++		 * ZX279127S: 厂商时钟树是私有实现（zxic,zx-*），mainline 没有对应驱动，
++		 * of_clk_get() 必然失败。退回 clock-frequency 属性或 250MHz(默认)。
++		 */
++		u32 rate = 0;
++
++		if (of_property_read_u32(np, "clock-frequency", &rate))
++			rate = 250000000;
++		pr_warn("global-timer: no clk, assume %u Hz\n", rate);
++		gt_clk = NULL;
++		gt_clk_rate = rate;
+ 	}
+ 
+-	gt_clk_rate = clk_get_rate(gt_clk);
+ 	gt_target_rate = gt_clk_rate / CONFIG_ARM_GT_INITIAL_PRESCALER_VAL;
+-	gt_clk_rate_change_nb.notifier_call =
+-		gt_clk_rate_change_cb;
+-	err = clk_notifier_register(gt_clk, &gt_clk_rate_change_nb);
+-	if (err) {
+-		pr_warn("Unable to register clock notifier\n");
+-		goto out_clk;
+-	}
+ 
+ 	gt_evt = alloc_percpu(struct clock_event_device);
+ 	if (!gt_evt) {
+@@ -427,9 +435,11 @@
+ out_free:
+ 	free_percpu(gt_evt);
+ out_clk_nb:
+-	clk_notifier_unregister(gt_clk, &gt_clk_rate_change_nb);
++	if (gt_clk)
++		clk_notifier_unregister(gt_clk, &gt_clk_rate_change_nb);
+ out_clk:
+-	clk_disable_unprepare(gt_clk);
++	if (gt_clk)
++		clk_disable_unprepare(gt_clk);
+ out_unmap:
+ 	iounmap(gt_base);
+ 	WARN(err, "ARM Global timer register failed (%d)\n", err);
