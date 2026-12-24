@@ -5,7 +5,8 @@
 这不是一份"成品固件"，而是一份**可复现的移植过程 + 工具链 + 逆向后的事实清单**。
 写这个仓库的唯一目的：让下一个拿到 ZX279127S / ZX279128R 设备的人，不用从 UART 为什么没输出开始重新踩坑。
 
-> 现状：**mainline Linux 6.6 已能在这颗 SoC 上启动**，串口（非标准 +4 偏移）可打印内核日志。
+> 现状：**mainline Linux 6.6 已能在这颗 SoC 上启动并跑起用户态进程**（PID 1 自建 shell 正常输出），
+> 串口发送已通、接收寄存器已定位到 `0x14`（FR），正在做最后一步"收到键盘输入"。
 > 未完成：NAND / 以太网 / PON 驱动 —— 这三块是私有 IP，mainline 无驱动，需要逆向。
 
 ---
@@ -114,8 +115,15 @@ UARTCR  +0x30   ->  +0x34   <- 实测 = 0x00000301 (UARTEN|TXE|RXE)
    必须显式传；且直接传 U-Boot 自己的 `fdtcontroladdr` 会触发 U-Boot 内部 `data abort`
    （`ft_board_setup` 之后的 fixup 阶段）。可用做法：`cp.b` 复制到独立地址后再传。
 4. **串口上传工具链**：XMODEM-1K（1024 字节块）+ 断点续传，实测稳定 7 KB/s，4.5MB 镜像约 11 分钟。
+5. **用户态 `/init`**：内嵌 initramfs + 3KB freestanding 程序，作为 PID 1 稳定运行。
+   **glibc 静态程序在这颗 A9 上会被 SIGILL 杀死**（`Tag_Advanced_SIMD_arch: NEONv1`），
+   必须 `-nostdlib -mgeneral-regs-only -no-pie` 自己实现 syscall，且不能用整数除法
+   （无硬件 idiv，会拉进 libgcc）。详见 [`docs/boot-log-stage8.md`](docs/boot-log-stage8.md)。
+6. **UART 接收寄存器定位**：`0x14` 是状态寄存器 FR，`0x100` 位与"收到字符"严格同步；
+   `0x04` 是回环寄存器（读回自己刚写的值），不能无脑读。定位方法是用 200ms 定时器扫
+   `0x94404000~0x9440404C` 并把变化 `printk` 出来。
 
-启动日志原文见 [`docs/boot-log.md`](docs/boot-log.md)。
+启动日志原文见 [`docs/boot-log.md`](docs/boot-log.md)、[`docs/boot-log-stage8.md`](docs/boot-log-stage8.md)。
 
 ---
 
@@ -126,9 +134,14 @@ UARTCR  +0x30   ->  +0x34   <- 实测 = 0x00000301 (UARTEN|TXE|RXE)
 | U-Boot 命令行 | ✅ |
 | DTB dump / 反编译 | ✅ 见 `dts/`（1539 行） |
 | mainline 内核启动 + earlycon | ✅ |
-| `debug_ll` 虚拟地址修复 | 🚧 代码已改，待上板验证 |
-| 完整控制台（pl011 +4 适配） | ❌ 待写 |
-| initramfs / rootfs | ❌ 待做 |
+| `debug_ll` 虚拟地址修复 | ✅ 已验证，物理 `0x94404004` / 虚拟 `0xf5109004` |
+| 内核定时器（`arm_global_timer` 无 clk 回退） | ✅ 500MHz，`sched_clock` 2ns |
+| 用户态 `/init`（PID 1） | ✅ 3KB freestanding，无 libc / 无 NEON |
+| 串口发送 | ✅ 写 `0x94404004`，字符间 ≈120µs 忙等 |
+| 串口接收（键盘输入） | 🚧 已定位 `FR = 0x14`、数据标志 `bit 0x100`，待上板验证 |
+| 完整 tty 控制台（pl011 适配） | ❌ 已证否 —— PrimeCell ID 读 0，布局非标，只能自建驱动 |
+| initramfs | ✅ 内嵌，`CONFIG_INITRAMFS_SOURCE` |
+| rootfs | ❌ 未定（全内存 / NAND 原厂 squashfs / 自建） |
 | SPI NAND 驱动（`zxic,zx-denali-nand`） | ❌ 无 mainline 驱动 |
 | 以太网 / 交换芯片（`zte,zx27912x-*`） | ❌ 私有 IP，零文档 |
 | PON MAC / 光模块 | ❌ 最难，不保证成功 |
