@@ -192,18 +192,18 @@ void _start(void)
 
 		if (c == '\r' || c == '\n') {
 			line[len] = 0;
+			/* 不做逐字符回显（回显会写 0x04，与 RX 侧值变化打架产生杂字），
+			 * 改为回车时整行回放一次，既能看到输入又不干扰接收。 */
+			outs("\r\n  > ");
+			outs(line);
 			run(line);
 			len = 0;
 			prompt();
 		} else if (c == 0x7f || c == 0x08) {
-			if (len > 0) {
-				len--;
-				outs("\b \b");
-			}
+			if (len > 0)
+				len--;		/* 无逐字符回显，退格静默 */
 		} else if (c >= 0x20 && len < 127) {
 			line[len++] = c;
-			if (fd >= 0)
-				syscall3(NR_write, fd, (int)&c, 1);
 		}
 	}
 }
