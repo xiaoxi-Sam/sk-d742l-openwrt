@@ -1,16 +1,17 @@
 # SK-D742L / ZXIC ZX279127S — mainline Linux bring-up
 
 Running **mainline Linux 6.6** on a stock ISP GPON ONT (Skyworth **SK-D742L**, SoC
-**ZTE Microelectronics ZX279127S**), documented step by step.
+**ZTE/ZTE Microelectronics ZX279127S**), documented step by step.
 
 This is **not** a finished firmware image. It is a reproducible bring-up log: the
 toolchain, the reverse-engineered register facts, and the dead ends, so the next
 person with this chip does not have to start from "why is my UART silent".
 
-> **Status:** mainline 6.6 boots, reaches userspace, and runs a 3 KB freestanding
-> PID 1 shell. UART TX works. UART RX register has been located and characterised
-> (`0x04`, shared TX/RX cell, `FR` is unreliable) — the receive path is being
-> validated now.
+> **Status:** mainline 6.6 boots, reaches userspace, runs a 3 KB freestanding
+> PID 1 shell, and the UART console is **bidirectional and usable** — keystrokes
+> reach the shell, `help` / `info` / `ticks` all return clean output with no stray
+> characters. The RX decision rule is "the value in `0x04` changed", plus a 60 ms
+> guard against buffered leftovers.
 > **Not working yet:** SPI NAND, Ethernet/switch, PON MAC. Those are private IP
 > with no mainline driver and no public documentation.
 
@@ -28,9 +29,9 @@ because **the vendor firmware on that generation is itself OpenWrt-based**. Thos
 ports just tweak the boot arguments and swap the rootfs.
 
 The Cortex-A9 generation (**ZX279127S / ZX279128R / ZX279128S**) is a completely
-different story. Vendor firmware is a proprietary stack, there is no OpenWrt
-lineage to lean on, and no BSP kernel source is published. So a BSP has to be
-built from mainline from scratch. That is what this repo records.
+different story. Vendor firmware is a proprietary VxWorks-ish stack, there is no
+OpenWrt lineage to lean on, and no BSP kernel source is published. So a BSP has to
+be built from mainline from scratch. That is what this repo records.
 
 If you found this page because you have a ZX279127S/ZX279128 device bricked or
 half-working — the findings below are the part you actually need.
@@ -47,7 +48,7 @@ half-working — the findings below are the part you actually need.
 | RAM | 512 MB DDR3 @ physical `0x40000000` |
 | Flash | 256 MB SPI NAND, GigaDevice/ESMT, ID `c8 92 c8`, block 128 KB / page 2048 / OOB 64 |
 | UART | 115200 8N1, base `0x94404000`, **all registers shifted +4 bytes** |
-| U-Boot | `2021.01-svn308776 (Mar 19 2025)`, `bootdelay=1`, **no `bootz`, no `go`, no `md5sum`** |
+| U-Boot | `2021.01-svn308776 (Mar 19 2025)`, `bootdelay` raised to 5, **no `bootz`, no `go`, no `md5sum`** |
 | Management | device `192.168.1.1`, PC set to `192.168.1.200/24` |
 
 ### UART wiring
@@ -110,10 +111,10 @@ Reproduce under U-Boot with `mw.l`:
 94404034: 00000301          <- that is UARTCR
 ```
 
-Characters need roughly 120 us of busy-wait between them, otherwise adjacent
+Characters need roughly 120 µs of busy-wait between them, otherwise adjacent
 bytes overwrite each other (observed as dropped characters, e.g. `Z292-EL-K`).
 
-### 2. The data register is shared between TX and RX — and FR lies
+### 2. The data register is shared between TX and RX — and `FR` lies
 
 This is the finding that cost the most time, and the one most likely to trip up
 anyone else.
@@ -133,30 +134,52 @@ provably arrived in `0x04`, bit `0x100` never asserted even once. Bit `0x100` is
 transitions that lined up suspiciously well with keystrokes — that correlation was
 an artifact of the register-monitor itself printing through the same UART.
 
-The working pattern is to treat `0x04` as a mailbox and clear it after use:
+**And here is the second trap: `0x04` cannot be cleared.** `writel(0, 0x04)` is
+silently ignored by the hardware — the cell still reads back the previous byte.
+So "read it, then write 0 to consume it" does **not** work. On real hardware that
+approach produced a runaway loop printing 160+ `'0'` characters (the U-Boot
+leftover `0x30`), drowning out every real keystroke.
+
+The only reliable decision rule is **edge detection on the value**:
 
 ```c
+static u32 zx_seen = 0xFFFFFFFF;   /* last value observed in 0x04 */
+static unsigned long zx_last_j;    /* time of last accepted byte */
+
 static int zx_getc(void)
 {
         u32 v = readl(base + 0x04);
 
         if (!(v & 0xff))
-                return -1;              /* empty */
+                return -1;
+        if (v == zx_seen)
+                return -1;              /* unchanged = old leftover */
 
-        writel(0, base + 0x04);         /* consume */
-        udelay(120);
+        zx_seen = v;
+
+        /* leftovers pop out back-to-back; real input is >60 ms apart */
+        if (time_before(jiffies, zx_last_j + msecs_to_jiffies(60)))
+                return -1;
+        zx_last_j = jiffies;
+
         return v & 0xff;
 }
 ```
 
-and to clear it on the transmit side too, otherwise the next read picks up your
-own last byte:
+Three more details that matter:
 
-```c
-/* after the last byte of a transmit chunk */
-writel(0, base + 0x04);
-udelay(120);
-```
+- **Do not touch `zx_seen` on the write path.** Writing does not change what
+  `0x04` reads back, so syncing `zx_seen` during TX desynchronises it from the
+  real RX value and injects one stray character after every keystroke.
+- **Do not echo characters one by one.** The echo writes `0x04`, which fights the
+  RX value-change detection. Echo the whole line on Enter instead
+  (`  > help`), which keeps the console readable without disturbing RX.
+- **Flush leftovers at init**: read `0x04` until two consecutive reads agree, and
+  use that as the baseline. Autoboot-race spaces and XMODEM control bytes
+  otherwise linger in the receive side.
+
+The full six-round investigation (five ruled-out approaches, with logs) is in
+[`docs/boot-log-stage9.md`](docs/boot-log-stage9.md).
 
 Also worth knowing: the PrimeCell ID registers at `0xFE0` read **all zero**, so
 `amba-pl011` will never bind no matter what you put in the device tree. A small
@@ -167,10 +190,10 @@ Register reference:
 | Offset | Meaning | Value observed |
 |---|---|---|
 | `0x00` | status / unknown | `0x01060000` constant |
-| `0x04` | **data, TX and RX shared** | last byte written |
+| `0x04` | **data, TX and RX shared** — write transmits, reads back last RX byte; **cannot be cleared with `writel(0)`** | last byte received |
 | `0x14` | `FR` — TX busy, *not* RX | `0x90` idle, `0x190` TX busy |
 | `0x24` | `IBRD` | 13 |
-| `0x28` | `FBRD` | 36, gives `uartclk = 115200*16*(13+36/64) = 24,998,400` (25 MHz) |
+| `0x28` | `FBRD` | 36 → `uartclk = 115200*16*(13+36/64) = 24,998,400` (25 MHz) |
 | `0x30` | `LCR_H` | `0x70` (8N1 + FIFO) |
 | `0x34` | `CR` | `0x301` (UARTEN\|TXE\|RXE) |
 | `0x38` | `IFLS` | `0x12` |
@@ -219,7 +242,7 @@ instruction in `memcpy` is rejected by the CPU. The init must be freestanding:
 arm-none-linux-gnueabihf-gcc -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -no-pie -fno-pie -Os -march=armv7-a -mfloat-abi=soft -mgeneral-regs-only -Wl,-e,_start -o init zxsh.c
 ```
 
-Result: **3,076 bytes**, `EXEC` (not PIE), zero VFP/SIMD attributes. Two traps:
+Result: ~3 KB, `EXEC` (not PIE), zero VFP/SIMD attributes. Two traps:
 
 - `-no-pie -fno-pie` is mandatory — a static PIE needs libc-style
   self-relocation, which nothing performs here.
@@ -245,24 +268,25 @@ correct pair here is physical `0x94404004` / virtual `0xf5109004`.
 
 | Item | Status |
 |---|---|
-| U-Boot command line | OK (`bootcmd=zxboot`, `bootdelay` raised to 5) |
-| DTB dump / decompile | OK, `dts/` (1,539 lines) |
-| mainline kernel boot + earlycon | OK |
-| `debug_ll` address fix | OK, validated |
-| timer (`arm_global_timer` fallback) | OK, 500 MHz, 2 ns `sched_clock` |
-| userspace `/init` as PID 1 | OK, 3 KB freestanding, no libc, no NEON |
-| UART transmit | OK, write `0x04`, ~120 us gap |
-| UART receive | IN PROGRESS — register located (`0x04`, shared cell), validation running |
-| full tty console (`pl011`) | RULED OUT — PrimeCell ID reads zero, non-standard layout |
-| initramfs | OK, built in via `CONFIG_INITRAMFS_SOURCE` |
-| rootfs | NOT STARTED (RAM-only / vendor squashfs / own OpenWrt rootfs) |
-| SPI NAND driver | NOT STARTED, no mainline driver |
-| Ethernet / switch | NOT STARTED, private IP, zero documentation |
-| PON MAC / optical | NOT STARTED, hardest part, success not guaranteed |
-| writing to NAND / rollback plan | NOT STARTED — **nothing has been written to flash yet** |
+| U-Boot command line | ✅ works (`bootcmd=zxboot`, `bootdelay` raised to 5) |
+| DTB dump / decompile | ✅ `dts/` (1,539 lines) |
+| mainline kernel boot + earlycon | ✅ |
+| `debug_ll` address fix | ✅ validated |
+| timer (`arm_global_timer` fallback) | ✅ 500 MHz, 2 ns `sched_clock` |
+| userspace `/init` as PID 1 | ✅ 3 KB freestanding, no libc, no NEON |
+| UART transmit | ✅ write `0x04`, ~120 µs gap |
+| UART receive | ✅ value-change rule + 60 ms guard; `help` / `info` verified on hardware |
+| full tty console (`pl011`) | ❌ ruled out — PrimeCell ID reads zero, non-standard layout |
+| initramfs | ✅ built in via `CONFIG_INITRAMFS_SOURCE` |
+| rootfs | ❌ undecided (RAM-only / vendor squashfs / own OpenWrt rootfs) |
+| SPI NAND driver | ❌ no mainline driver |
+| Ethernet / switch | ❌ private IP, zero documentation |
+| PON MAC / optical | ❌ hardest part, success not guaranteed |
+| writing to NAND / rollback plan | ❌ **nothing has been written to flash yet** |
 
-Boot log excerpts live in [`docs/boot-log.md`](docs/boot-log.md) and
-[`docs/boot-log-stage8.md`](docs/boot-log-stage8.md).
+Boot log excerpts live in [`docs/boot-log.md`](docs/boot-log.md),
+[`docs/boot-log-stage8.md`](docs/boot-log-stage8.md) and
+[`docs/boot-log-stage9.md`](docs/boot-log-stage9.md).
 
 ---
 
@@ -304,7 +328,7 @@ SK-D742N, ZTE F6xx series (A9 models), D-Link and Tenda ONTs from the same era.
 If you are unsure whether your unit qualifies, dump the DTS and compare `compatible`
 against `zte,zx279127s`.
 
-中文说明见 [README.md](README.md).
+中文说明见 [README.md](README.md)。
 
 ---
 
