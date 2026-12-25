@@ -1,12 +1,16 @@
 # SK-D742L (ZXIC ZX279127S) — Mainline Linux bring-up
 
+**中文** | [English](README.en.md)
+
 创维 **SK-D742L** 光猫（SoC：中兴微 **ZX279127S**，Cortex-A9 1GHz / 512MB DDR3 @0x40000000 / 256MB SPI NAND）的 **mainline Linux / OpenWrt 移植记录**。
 
 这不是一份"成品固件"，而是一份**可复现的移植过程 + 工具链 + 逆向后的事实清单**。
 写这个仓库的唯一目的：让下一个拿到 ZX279127S / ZX279128R 设备的人，不用从 UART 为什么没输出开始重新踩坑。
 
-> 现状：**mainline Linux 6.6 已能在这颗 SoC 上启动并跑起用户态进程**（PID 1 自建 shell 正常输出），
-> 串口发送已通、接收寄存器已定位到 `0x14`（FR），正在做最后一步"收到键盘输入"。
+> 现状：**mainline Linux 6.6 已能在这颗 SoC 上启动，内置 initramfs 跑起 PID 1，串口双向控制台可用**
+> （键盘输入 → 行缓冲 → 命令分发 → 输出，`help` / `info` / `ticks` 实测正常，零杂字）。
+> 接收判据是"`0x04` 的值发生变化"：它是收发共用数据寄存器，写 0 清不掉，只能靠记住上一次字节做边沿检测，
+> 并叠加 60ms 门限抑制残留字节。
 > 未完成：NAND / 以太网 / PON 驱动 —— 这三块是私有 IP，mainline 无驱动，需要逆向。
 
 ---
@@ -119,11 +123,17 @@ UARTCR  +0x30   ->  +0x34   <- 实测 = 0x00000301 (UARTEN|TXE|RXE)
    **glibc 静态程序在这颗 A9 上会被 SIGILL 杀死**（`Tag_Advanced_SIMD_arch: NEONv1`），
    必须 `-nostdlib -mgeneral-regs-only -no-pie` 自己实现 syscall，且不能用整数除法
    （无硬件 idiv，会拉进 libgcc）。详见 [`docs/boot-log-stage8.md`](docs/boot-log-stage8.md)。
-6. **UART 接收寄存器定位**：`0x14` 是状态寄存器 FR，`0x100` 位与"收到字符"严格同步；
-   `0x04` 是回环寄存器（读回自己刚写的值），不能无脑读。定位方法是用 200ms 定时器扫
-   `0x94404000~0x9440404C` 并把变化 `printk` 出来。
+6. **UART 接收判据（六轮迭代定案）**：`0x04` 是**收发共用的数据寄存器**，外部数据到达也写进这个单元。
+   最关键的结论是 **`0x04` 清不掉**：`writel(0)` 被硬件当无效写忽略，读回仍是上一个字节，
+   于是"读到就回显"会自激，实测刷出 160+ 个 `'0'` 把真实输入全淹掉。
+   唯一可靠判据是**值是否变化**：记住上一次的字节（`zx_seen`），只有读到的值与之不同才认作新字符；
+   再叠加 60ms 门限，抑制抢 autoboot 的空格与 XMODEM 控制字节被连续快读。
+   `0x14` 恒为 `0x90`，`0x100` 位是 **TX 忙**标志，不是 RX 就绪 —— 早期靠 200ms 定时器扫寄存器
+   观察到的 `0x90↔0x190` 跳变，其实是监控自己打印造成的假象。
+   六轮否证与最终方案见 [`docs/boot-log-stage9.md`](docs/boot-log-stage9.md)。
 
-启动日志原文见 [`docs/boot-log.md`](docs/boot-log.md)、[`docs/boot-log-stage8.md`](docs/boot-log-stage8.md)。
+启动日志原文见 [`docs/boot-log.md`](docs/boot-log.md)、[`docs/boot-log-stage8.md`](docs/boot-log-stage8.md)、
+[`docs/boot-log-stage9.md`](docs/boot-log-stage9.md)。
 
 ---
 
@@ -138,7 +148,7 @@ UARTCR  +0x30   ->  +0x34   <- 实测 = 0x00000301 (UARTEN|TXE|RXE)
 | 内核定时器（`arm_global_timer` 无 clk 回退） | ✅ 500MHz，`sched_clock` 2ns |
 | 用户态 `/init`（PID 1） | ✅ 3KB freestanding，无 libc / 无 NEON |
 | 串口发送 | ✅ 写 `0x94404004`，字符间 ≈120µs 忙等 |
-| 串口接收（键盘输入） | 🚧 已定位 `FR = 0x14`、数据标志 `bit 0x100`，待上板验证 |
+| 串口接收（键盘输入） | ✅ 值变化判据 + 60ms 门限，`help` / `info` 实测可用 |
 | 完整 tty 控制台（pl011 适配） | ❌ 已证否 —— PrimeCell ID 读 0，布局非标，只能自建驱动 |
 | initramfs | ✅ 内嵌，`CONFIG_INITRAMFS_SOURCE` |
 | rootfs | ❌ 未定（全内存 / NAND 原厂 squashfs / 自建） |
