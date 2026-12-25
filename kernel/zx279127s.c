@@ -5,15 +5,16 @@
 // amba-pl011 无法 probe。实测（U-Boot: md.l 0x94404000 40）：
 //
 //   0x00 = 0x01060000        状态/未知
-//   0x04 = 最后发送的字节     写 TX 有效，读会回读自己 -> 自激
-//   0x14 = FR                状态寄存器，0x100 位与“收到字符”同步
+//   0x04 = 收发共用数据寄存器  写=发送，外部数据到达也落这里；写 0 清不掉
 //   0x24 = IBRD = 13
 //   0x28 = FBRD = 36          uartclk = 115200*16*(13+36/64) = 24,998,400 = 25MHz
 //   0x30 = LCR_H = 0x70
 //   0x34 = CR    = 0x301
 //   0x38 = IFLS  = 0x12
 //
-// 接收必须“先看 FR 再读 DR”，否则读到的是自己刚写进去的回显。
+// 接收判据（2026-12-25 六轮迭代定案，见 docs/boot-log-stage9.md）：
+//   0x04 清不掉，writel(0) 被硬件忽略，读回仍是上一个字节；
+//   唯一可靠判据是“值是否变化”，再叠 60ms 门限抑制残留字节。
 #include <linux/of.h>
 #include <linux/io.h>
 #include <linux/delay.h>
@@ -28,17 +29,19 @@
 
 #define ZX_UART_BASE	0x94404000
 #define ZX_UART_DR	0x04
-#define ZX_UART_FR	0x14
-#define ZX_FR_RX	0x100		/* 数据就绪（标准 PL011 此处是 RI） */
 #define ZX_REG_N	20	/* 0x00 .. 0x4C */
 
 static void __iomem *zx_uart_base;
 static u32 zx_last_tx;
 static unsigned long zx_last_tx_j;
+/* 最后一次与 0x04 交互的字节，用作“值变化”判据 */
+static u32 zx_seen = 0xFFFFFFFF;
+/* 上一次承认输入的时刻，用于抑制残留字节被连续快读 */
+static unsigned long zx_last_j;
 
 static u32 zx_snap[ZX_REG_N];
 static struct timer_list zx_timer;
-static int zx_ticks = 450;	/* 450 * 200ms = 90s 诊断窗口 */
+static int zx_ticks = 0;	/* 关闭寄存器监控：它会污染 TX，导致假接收 */
 
 static void zx_mon(struct timer_list *t)
 {
@@ -84,39 +87,40 @@ static ssize_t zxuart_write(struct file *f, const char __user *ubuf,
 
 /* 返回 0..255 表示一个字符，-1 表示暂时没有
  *
- * 实测（zxmon 抓到的）：
- *   0x14 = FR，在 0x90 与 0x190 之间跳，差 0x100，与“收到字符”时刻对齐
- *   0x04 = 写即发送，读会回读自己刚写的值（回环），不能无脑读
- * 所以：先看 FR 的 0x100 位，有数据再读，并把 r00/r04 原值打出来定案。
+ * 实测定案（2026-12-25 上板，注入 a/b/c/d/CR 验证）：
+ *   0x04 = 收发共用的数据寄存器。写=发送；外部数据到达也写进这个单元。
+ *          读它会读回自己刚写的字符。
+ *   0x14 = FR。全程恒为 0x90，注入字符时 0x100 位从未置位 ——
+ *          它是 TX 忙标志，不是 RX 就绪。uimg11 观察到的 0x90<->0x190
+ *          跳变是 shell 自己回显造成的假象，不能用来判接收。
+ *
+ * 关键：0x04 清不掉。writel(0) 被硬件当无效写忽略，读回仍是上一个字节，
+ * 于是“读到就回显”会形成 '0'（U-Boot 残留 0x30）无限刷屏，把真实输入淹没
+ * （uimg13 上板实测：注入 abcd+CR，行缓冲得到 160 个 '0'）。
+ * 唯一可靠的判据是“值是否变化”：zx_seen 记录最后一次读到的 0x04 值，写操作不参与，
+ * 读到的值与之不同才认作新字符。代价是连续相同字符（如 "ll"）会丢一个。
  */
-static unsigned long zx_last_log;
-
 static int zx_getc(void)
 {
-	u32 fr = readl(zx_uart_base + ZX_UART_FR);
-	u32 v0, v4;
+	u32 v = readl(zx_uart_base + ZX_UART_DR);
 
-	if (!(fr & ZX_FR_RX))
+	if (!(v & 0xff))
 		return -1;
+	if (v == zx_seen)
+		return -1;	/* 与上次相同 = 旧残留，不是新输入 */
 
-	v0 = readl(zx_uart_base + 0x00);
-	v4 = readl(zx_uart_base + ZX_UART_DR);
+	zx_seen = v;
 
-	if (time_after(jiffies, zx_last_log + HZ / 5)) {
-		pr_info("[zxrx] fr=%08x r00=%08x r04=%08x\n", fr, v0, v4);
-		zx_last_log = jiffies;
-	}
+	/*
+	 * 抢 autoboot 的空格和 XMODEM 控制字节会留在接收侧，内核起来后
+	 * 被“连续快读”弹出。真实输入（人工/脚本）间隔都在 60ms 以上，
+	 * 所以 60ms 内的第二次变化一律当残留丢弃。
+	 */
+	if (time_before(jiffies, zx_last_j + msecs_to_jiffies(60)))
+		return -1;
+	zx_last_j = jiffies;
 
-	if ((v0 & 0xff) >= 0x20 && (v0 & 0xff) < 0x7f)
-		return v0 & 0xff;
-	if ((v4 & 0xff) >= 0x20 && (v4 & 0xff) < 0x7f)
-		return v4 & 0xff;
-	if ((v0 & 0xff) == 0x0d || (v0 & 0xff) == 0x0a)
-		return v0 & 0xff;
-	if ((v4 & 0xff) == 0x0d || (v4 & 0xff) == 0x0a)
-		return v4 & 0xff;
-
-	return -1;
+	return v & 0xff;
 }
 
 static ssize_t zxuart_read(struct file *f, char __user *ubuf,
@@ -170,6 +174,23 @@ static int __init zxuart_init(void)
 
 	for (i = 0; i < ZX_REG_N; i++)
 		zx_snap[i] = readl(zx_uart_base + i * 4);
+
+	/* 清掉开机残留在接收侧的字节：连续读直到两次结果相同 */
+	{
+		u32 a, b;
+		int k;
+
+		for (k = 0; k < 128; k++) {
+			a = readl(zx_uart_base + ZX_UART_DR);
+			b = readl(zx_uart_base + ZX_UART_DR);
+			if (a == b) {
+				zx_seen = a;
+				break;
+			}
+			zx_seen = b;
+		}
+		zx_last_j = jiffies;
+	}
 
 	timer_setup(&zx_timer, zx_mon, 0);
 	mod_timer(&zx_timer, jiffies + msecs_to_jiffies(200));
