@@ -1,6 +1,6 @@
 # U-Boot 使用笔记
 
-版本：`U-Boot 2021.01-svn308776 (Mar 19 2025)`，`Model: ZTE ZX279127S`。
+版本：`U-Boot 2021.01`，`Model: ZTE ZX279127S`。
 
 ## 命令集（实测可用）
 
