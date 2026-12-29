@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """把 zImage 包成 U-Boot legacy uImage
 
-这块 U-Boot（2021.01-svn308776）没有 bootz、没有 go，只认 bootm + legacy 头。
+这块 U-Boot（2021.01）没有 bootz、没有 go，只认 bootm + legacy 头。
 
 用法：
     python mk_uimg.py zImage uimage.bin 0x46ff0040
