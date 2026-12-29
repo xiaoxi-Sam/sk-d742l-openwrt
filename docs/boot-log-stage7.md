@@ -7,13 +7,13 @@
 1. `drivers/clocksource/arm_global_timer.c` 回退频率 **250MHz → 500MHz**
    实测依据：按 250MHz 算出的 `BogoMIPS=500.00`，改 500MHz 后 `BogoMIPS=1000.00`，
    `sched_clock` 分辨率从 4ns 变 2ns，时间走速与实际一致。
-2. 内嵌最小 initramfs（`CONFIG_INITRAMFS_SOURCE=/home/user/initramfs`）
+2. 内嵌最小 initramfs（`CONFIG_INITRAMFS_SOURCE=<local initramfs dir>`）
    里面只有一个静态 ARM ELF `/init`（1,388 字节，无 libc，直接 syscall）：
    - `mknod("/dev/kmsg", S_IFCHR|0600, MKDEV(1,11))` —— initramfs 里没有该节点，PID1 自己建
    - `open("/dev/kmsg")` + `write()` 输出，绕开未注册的 ttyAMA0
    - 死循环忙等打点，证明调度/系统调用仍然正常
 
-镜像：`uimg7.bin` 4,475,064 字节，SHA256 `76008a2abcc82e86ff9e8e6b01275a554658c787b4f37aaa2d4745dbaca895e5`
+镜像：`uimg7.bin` 4,475,064 字节（镜像哈希不入库）。
 
 ## 完整日志（节选）
 
