@@ -42,13 +42,13 @@ half-working — the findings below are the part you actually need.
 
 | Item | Value |
 |---|---|
-| Model | Skyworth SK-D742L (Guangdong Mobile, region 310) |
-| Firmware | `SK-D742L_V2.0.0_SVN337494_VID198_DQ310` |
+| Model | Skyworth SK-D742L |
+| Firmware | V2.0.0 |
 | SoC | ZXIC ZX279127S, ARMv7 **Cortex-A9 single core**, 1 GHz (CPUID `414fc091`) |
 | RAM | 512 MB DDR3 @ physical `0x40000000` |
 | Flash | 256 MB SPI NAND, GigaDevice/ESMT, ID `c8 92 c8`, block 128 KB / page 2048 / OOB 64 |
 | UART | 115200 8N1, base `0x94404000`, **all registers shifted +4 bytes** |
-| U-Boot | `2021.01-svn308776 (Mar 19 2025)`, `bootdelay` raised to 5, **no `bootz`, no `go`, no `md5sum`** |
+| U-Boot | `2021.01`, `bootdelay` raised to 5, **no `bootz`, no `go`, no `md5sum`** |
 | Management | device `192.168.1.1`, PC set to `192.168.1.200/24` |
 
 ### UART wiring
@@ -273,6 +273,9 @@ correct pair here is physical `0x94404004` / virtual `0xf5109004`.
 | mainline kernel boot + earlycon | ✅ |
 | `debug_ll` address fix | ✅ validated |
 | timer (`arm_global_timer` fallback) | ✅ 500 MHz, 2 ns `sched_clock` |
+| clock provider (gate/LSP/osc/PLL) | ✅ validated on hardware, see `kernel/clk-zx.c` |
+| clock fixed-factor / mux / divider | 🧪 compiles clean, pending board validation |
+| GPIO / pinctrl / reset | ❌ not started |
 | userspace `/init` as PID 1 | ✅ 3 KB freestanding, no libc, no NEON |
 | UART transmit | ✅ write `0x04`, ~120 µs gap |
 | UART receive | ✅ value-change rule + 60 ms guard; `help` / `info` verified on hardware |
