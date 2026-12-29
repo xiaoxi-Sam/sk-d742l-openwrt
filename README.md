@@ -32,7 +32,7 @@ OpenWrt 官方论坛对 ZX279128R/S 这一代（Cortex-A9）的结论是"SoC isn
 
 | 项目 | 值 |
 |---|---|
-| 型号 | 创维 SK-D742L，固件 `SK-D742L_V2.0.0_SVN337494_VID198_DQ310` |
+| 型号 | 创维 SK-D742L，固件版本 V2.0.0 |
 | SoC | ZXIC ZX279127S，ARMv7 Cortex-A9 单核 1GHz（CPUID `414fc091`） |
 | 内存 | 512MB DDR3，物理基址 `0x40000000` |
 | 存储 | 256MB SPI NAND（GigaDevice/ESMT，ID `c8 92 c8`），block 128KB / page 2048 / OOB 64 |
@@ -146,6 +146,9 @@ UARTCR  +0x30   ->  +0x34   <- 实测 = 0x00000301 (UARTEN|TXE|RXE)
 | mainline 内核启动 + earlycon | ✅ |
 | `debug_ll` 虚拟地址修复 | ✅ 已验证，物理 `0x94404004` / 虚拟 `0xf5109004` |
 | 内核定时器（`arm_global_timer` 无 clk 回退） | ✅ 500MHz，`sched_clock` 2ns |
+| 时钟 provider（gate/LSP/osc/PLL） | ✅ 已板验，见 `kernel/clk-zx.c` |
+| 时钟 fixed-factor / mux / divider | 🧪 离线编译干净，待板验 |
+| GPIO / pinctrl / reset | ❌ 待开发 |
 | 用户态 `/init`（PID 1） | ✅ 3KB freestanding，无 libc / 无 NEON |
 | 串口发送 | ✅ 写 `0x94404004`，字符间 ≈120µs 忙等 |
 | 串口接收（键盘输入） | ✅ 值变化判据 + 60ms 门限，`help` / `info` 实测可用 |
