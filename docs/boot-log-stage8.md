@@ -10,7 +10,7 @@
 
 ## 1. 用户态跑通（PID 1）
 
-`CONFIG_INITRAMFS_SOURCE=/home/user/initramfs` 内嵌 3,076 字节的 freestanding `/init`，启动日志：
+`CONFIG_INITRAMFS_SOURCE=<local initramfs dir>` 内嵌 3,076 字节的 freestanding `/init`，启动日志：
 
 ```
 devtmpfs: initialized
@@ -138,12 +138,14 @@ return readl(base + 0x04) & 0xff;
 
 ## 4. 镜像
 
-| 文件 | 大小 | SHA256 | 说明 |
-|---|---|---|---|
-| uimg9.bin | 4,671,568 | `42772faf…` | `/dev/zxuart` + glibc shell，init 被 SIGILL 杀 |
-| uimg10.bin | 4,480,368 | `cfa94c8e…` | 换 freestanding shell，**banner 正常** |
-| uimg11.bin | 4,479,992 | `d0c61bb2…` | 加 200ms 寄存器监控，**定位到 FR=0x14** |
-| uimg12.bin | 4,479,736 | `838869ad…` | 按 `FR & 0x100` 判据接收 + `[zxrx]` 探针，**待上板验证** |
+| 文件 | 大小 | 说明 |
+|---|---|---|
+| uimg9.bin | 4,671,568 | `/dev/zxuart` + glibc shell，init 被 SIGILL 杀 |
+| uimg10.bin | 4,480,368 | 换 freestanding shell，**banner 正常** |
+| uimg11.bin | 4,479,992 | 加 200ms 寄存器监控，**定位到 FR=0x14** |
+| uimg12.bin | 4,479,736 | 按 `FR & 0x100` 判据接收 + `[zxrx]` 探针，**待上板验证** |
+
+镜像二进制与哈希不入库。
 
 ---
 
