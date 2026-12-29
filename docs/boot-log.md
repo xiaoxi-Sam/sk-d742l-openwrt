@@ -1,6 +1,6 @@
-# 串口实测日志（原文）
+# 串口实测日志（结论摘录）
 
-以下均为 TTL 串口 115200 8N1 抓取，未做删改（仅去除控制字符）。
+以下均为 TTL 串口 115200 8N1 抓取；已剔除区域码、运营商配置名等个体标识，仅保留通用技术事实。
 
 ## 1. 冷启动 → U-Boot
 
@@ -12,7 +12,7 @@ non secure boot
 Jump
 DDR4 8 rate 0x0000042A bit size 0x20000000
 
-U-Boot 2021.01-svn308776 (Mar 19 2025 - 09:19:18 +0800)
+U-Boot 2021.01
 
 Model: ZTE ZX279127S
 DRAM:  512 MiB
@@ -103,9 +103,9 @@ fp : 94404000
 原厂固件本身是 Linux，串口能看完整启动过程：
 
 ```
-region code:310
-region name:Guangdong
-sky: found config xml [/etc/gponcfg/db_default_Guangdong_cfg.xml]
+region code:<redacted>
+region name:<redacted>
+sky: found config xml [/etc/gponcfg/<vendor>_cfg.xml]
 model: SK-D742L
 softversion: V2.0.0
 ...
